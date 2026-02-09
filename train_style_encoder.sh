@@ -49,13 +49,16 @@ DATA_ROOTS=(
 )
 
 # JSON文件统一位置
-JSON_ROOT="${JSON_ROOT:-${DATA_ROOT}/dataset_jsons/splits}"
+JSON_ROOT="${JSON_ROOT:-${DATA_ROOT}/dataset_jsons/dualtalk_splits}"
 
 # 训练JSON文件（使用绝对路径）
 TRAIN_JSONS=(
-    "${JSON_ROOT}/digital_human.json"
-    "${JSON_ROOT}/MEAD_VHAP_train.json"
-    "${JSON_ROOT}/MultiModal200_train.json"
+    "${JSON_ROOT}/train.json"
+)
+
+# 验证JSON文件（使用绝对路径）
+VAL_JSONS=(
+    "${JSON_ROOT}/val.json"
 )
 
 # 验证JSON文件是否存在
@@ -67,13 +70,20 @@ for json_path in "${TRAIN_JSONS[@]}"; do
         echo -e "${GREEN}✓ 找到: $json_path${NC}"
     fi
 done
+for json_path in "${VAL_JSONS[@]}"; do
+    if [ ! -f "$json_path" ]; then
+        echo -e "${YELLOW}警告: JSON文件不存在: $json_path${NC}"
+    else
+        echo -e "${GREEN}✓ 找到: $json_path${NC}"
+    fi
+done
 
 # Style Encoder 训练参数
-EXP_NAME="${EXP_NAME:-style_encoder_multi_dataset}"
+EXP_NAME="${EXP_NAME:-style_encoder_multi_dataset_neck}"
 STATS_FILE="${STATS_FILE:-stats_train.npz}"
 BATCH_SIZE="${BATCH_SIZE:-32}"
 N_MOTIONS="${N_MOTIONS:-100}"
-FPS="${FPS:-25}"
+FPS="${FPS:-30}"
 MAX_ITER="${MAX_ITER:-100000}"
 LR="${LR:-0.0001}"
 TEMPERATURE="${TEMPERATURE:-0.1}"
@@ -111,6 +121,7 @@ TRAIN_CMD="python main_se.py \
     --mode train \
     --data_roots ${DATA_ROOTS[@]} \
     --data_jsons ${TRAIN_JSONS[@]} \
+    --val_jsons ${VAL_JSONS[@]} \
     --stats_file ${STATS_FILE} \
     --exp_name ${EXP_NAME} \
     --fps ${FPS} \
@@ -125,6 +136,7 @@ TRAIN_CMD="python main_se.py \
     --mlp_ratio ${MLP_RATIO} \
     --rot_repr aa \
     --no_head_pose \
+    --use_neck_pose \
     --val_iter ${VAL_ITER} \
     --save_iter ${SAVE_ITER}"
 
@@ -160,4 +172,3 @@ else
     echo -e "${RED}============================================================${NC}"
     exit $TRAIN_EXIT_CODE
 fi
-

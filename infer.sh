@@ -69,8 +69,7 @@ DATA_ROOTS=(
 
 # 测试JSON文件（相对于data_root）
 TEST_JSONS=(
-    # "dataset_jsons/splits/MEAD_VHAP_test.json"
-    "dataset_jsons/splits/MultiModal200_test.json"
+    "dataset_jsons/dualtalk_splits/test.json"
 )
 
 # 验证JSON文件是否存在（使用公共 DATA_ROOT）
@@ -88,8 +87,8 @@ done
 EXP_NAME="${EXP_NAME:-multi_dataset_train-260105_164054}"
 ITER="${ITER:-40000}"
 STATS_FILE="${STATS_FILE:-stats_train.npz}"
-STYLE_ENC_CKPT="${STYLE_ENC_CKPT:-/home/caizhuoqiang/Code/audio_driven_baseline/DiffPoseTalk/experiments/SE/style_encoder_multi_dataset-260104_221342/checkpoints/iter_0100000.pt}"
-OUTPUT_DIR="${OUTPUT_DIR:-results/metrics}"
+STYLE_ENC_CKPT="${STYLE_ENC_CKPT:-/home/caizhuoqiang/Code/audio_driven_baseline/DiffPoseTalk/experiments/SE/style_encoder_multi_dataset-260104_221342/checkpoints/iter_0100000_neck.pt}"
+OUTPUT_DIR="${OUTPUT_DIR:-results/dialogue}"
 N_REPETITIONS="${N_REPETITIONS:-1}"
 
 # 检查模型文件是否存在

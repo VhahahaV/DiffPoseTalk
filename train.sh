@@ -48,18 +48,28 @@ DATA_ROOTS=(
 )
 
 # JSON文件统一位置
-JSON_ROOT="${JSON_ROOT:-${DATA_ROOT}/dataset_jsons/splits}"
+JSON_ROOT="${JSON_ROOT:-${DATA_ROOT}/dataset_jsons/dualtalk_splits}"
 
 # 训练JSON文件（使用绝对路径）
 TRAIN_JSONS=(
-    "${JSON_ROOT}/digital_human.json"
-    "${JSON_ROOT}/MEAD_VHAP_train.json"
-    "${JSON_ROOT}/MultiModal200_train.json"
+    "${JSON_ROOT}/train.json"
+)
+
+# 验证JSON文件（使用绝对路径）
+VAL_JSONS=(
+    "${JSON_ROOT}/val.json"
 )
 
 # 验证JSON文件是否存在
 echo -e "${YELLOW}检查数据文件...${NC}"
 for json_path in "${TRAIN_JSONS[@]}"; do
+    if [ ! -f "$json_path" ]; then
+        echo -e "${YELLOW}警告: JSON文件不存在: $json_path${NC}"
+    else
+        echo -e "${GREEN}✓ 找到: $json_path${NC}"
+    fi
+done
+for json_path in "${VAL_JSONS[@]}"; do
     if [ ! -f "$json_path" ]; then
         echo -e "${YELLOW}警告: JSON文件不存在: $json_path${NC}"
     else
@@ -72,12 +82,12 @@ EXP_NAME="${EXP_NAME:-multi_dataset_train}"
 STATS_FILE="${STATS_FILE:-stats_train.npz}"
 BATCH_SIZE="${BATCH_SIZE:-11}"
 N_MOTIONS="${N_MOTIONS:-100}"
-FPS="${FPS:-25}"
+FPS="${FPS:-30}"
 MAX_ITER="${MAX_ITER:-51000}"  # 1000 epochs * (561 total_samples / 11 batch_size)
 LR="${LR:-0.0001}"
 
-# Style Encoder checkpoint (使用最新训练好的)
-STYLE_ENC_CKPT="${STYLE_ENC_CKPT:-experiments/SE/style_encoder_multi_dataset-260104_221342/checkpoints/iter_0100000.pt}"
+# Style Encoder checkpoint (修改现有 checkpoint 支持 neck pose)
+STYLE_ENC_CKPT="${STYLE_ENC_CKPT:-experiments/SE/style_encoder_multi_dataset-260104_221342/checkpoints/iter_0100000_neck.pt}"
 
 # 显示训练配置
 echo -e "${GREEN}============================================================${NC}"
@@ -102,6 +112,7 @@ TRAIN_CMD="python main_dpt.py \
     --mode train \
     --data_roots ${DATA_ROOTS[@]} \
     --data_jsons ${TRAIN_JSONS[@]} \
+    --val_jsons ${VAL_JSONS[@]} \
     --stats_file ${STATS_FILE} \
     --exp_name ${EXP_NAME} \
     --fps ${FPS} \
@@ -112,7 +123,8 @@ TRAIN_CMD="python main_dpt.py \
     --guiding_conditions audio,style \
     --style_enc_ckpt ${STYLE_ENC_CKPT} \
     --d_style 128 \
-    --no_head_pose"
+    --no_head_pose \
+    --use_neck_pose"
 
 # 显示完整命令
 echo -e "${YELLOW}执行训练命令:${NC}"
@@ -145,4 +157,3 @@ else
     echo -e "${RED}============================================================${NC}"
     exit $TRAIN_EXIT_CODE
 fi
-

@@ -133,6 +133,9 @@ class DiffTalkingHead(nn.Module):
     def device(self):
         return next(self.parameters()).device
 
+    def _expected_audio_len(self) -> int:
+        return round(16000.0 * self.n_motions / float(self.fps))
+
     def forward(self, motion_feat, audio_or_feat, shape_feat, style_feat=None,
                 prev_motion_feat=None, prev_audio_feat=None, time_step=None, indicator=None):
         """
@@ -156,8 +159,9 @@ class DiffTalkingHead(nn.Module):
 
         if audio_or_feat.ndim == 2:
             # Extract audio features
-            assert audio_or_feat.shape[1] == 16000 * self.n_motions / self.fps, \
-                f'Incorrect audio length {audio_or_feat.shape[1]}'
+            expected_audio_len = self._expected_audio_len()
+            assert audio_or_feat.shape[1] == expected_audio_len, \
+                f'Incorrect audio length {audio_or_feat.shape[1]}, expected {expected_audio_len}'
             audio_feat_saved = self.extract_audio_feature(audio_or_feat)  # (N, L, feature_dim)
         elif audio_or_feat.ndim == 3:
             assert audio_or_feat.shape[1] == self.n_motions, f'Incorrect audio feature length {audio_or_feat.shape[1]}'
@@ -281,8 +285,9 @@ class DiffTalkingHead(nn.Module):
 
         if audio_or_feat.ndim == 2:
             # Extract audio features
-            assert audio_or_feat.shape[1] == 16000 * self.n_motions / self.fps, \
-                f'Incorrect audio length {audio_or_feat.shape[1]}'
+            expected_audio_len = self._expected_audio_len()
+            assert audio_or_feat.shape[1] == expected_audio_len, \
+                f'Incorrect audio length {audio_or_feat.shape[1]}, expected {expected_audio_len}'
             audio_feat = self.extract_audio_feature(audio_or_feat)  # (N, L, feature_dim)
         elif audio_or_feat.ndim == 3:
             assert audio_or_feat.shape[1] == self.n_motions, f'Incorrect audio feature length {audio_or_feat.shape[1]}'

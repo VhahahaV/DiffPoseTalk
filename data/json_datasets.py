@@ -18,6 +18,98 @@ except Exception:
     pass
 
 
+META_PATH_KEYS = {'audio_path', 'audio', 'flame_coeff_save_path', 'flame_path', 'flame_coeff_path'}
+
+
+def _is_sample_meta(obj: Any) -> bool:
+    return isinstance(obj, dict) and any(k in obj for k in META_PATH_KEYS)
+
+
+def _flatten_json_content(content: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Flatten both single-sample and dialogue(two-partner) JSON structures.
+
+    Returns entries as dicts containing:
+      - sample_id: unique sample key for this entry
+      - dialog_id: top-level id if dialogue json, else None
+      - partner_id: partner key if dialogue json, else None
+      - meta: sample metadata dict
+    """
+    flattened = []
+    for top_id, top_val in content.items():
+        # Legacy flat format: {sample_id: meta}
+        if _is_sample_meta(top_val):
+            flattened.append({
+                'sample_id': str(top_id),
+                'dialog_id': None,
+                'partner_id': None,
+                'meta': top_val,
+            })
+            continue
+
+        # Dialogue format: {dialog_id: {partner_a: meta, partner_b: meta}}
+        if isinstance(top_val, dict):
+            partner_entries = [(pid, pmeta) for pid, pmeta in top_val.items() if _is_sample_meta(pmeta)]
+            if len(partner_entries) == 0:
+                continue
+            for partner_id, partner_meta in partner_entries:
+                flattened.append({
+                    'sample_id': f'{top_id}/{partner_id}',
+                    'dialog_id': str(top_id),
+                    'partner_id': str(partner_id),
+                    'meta': partner_meta,
+                })
+
+    return flattened
+
+
+def _normalize_rel_path(rel_path: Optional[str]) -> Optional[str]:
+    if rel_path is None:
+        return None
+    rel = str(rel_path).strip()
+    return rel if rel else None
+
+
+def _select_dataset_name_from_meta(meta: Dict[str, Any], json_path: Path) -> str:
+    dataset_name = meta.get('dataset') or meta.get('dataset_name')
+    if dataset_name:
+        return str(dataset_name)
+
+    for key in ['audio_path', 'audio', 'flame_coeff_save_path', 'flame_path', 'video_path', 'frame_dir']:
+        rel = _normalize_rel_path(meta.get(key))
+        if rel is None:
+            continue
+        token = rel.replace('\\', '/').split('/')[0]
+        if token:
+            return token
+
+    stem_lower = json_path.stem.lower()
+    if stem_lower in {'train', 'val', 'valid', 'validation', 'test'}:
+        return json_path.parent.name
+    return json_path.stem
+
+
+def _get_audio_rel(meta: Dict[str, Any]) -> Optional[str]:
+    return _normalize_rel_path(meta.get('audio_path') or meta.get('audio'))
+
+
+def _get_flame_rel(meta: Dict[str, Any]) -> Optional[str]:
+    return _normalize_rel_path(meta.get('flame_coeff_save_path') or meta.get('flame_path') or meta.get('flame_coeff_path'))
+
+
+def _resolve_required_paths(meta: Dict[str, Any], root: Path) -> tuple[Optional[Path], Optional[Path]]:
+    audio_rel = _get_audio_rel(meta)
+    flame_rel = _get_flame_rel(meta)
+    if audio_rel is None or flame_rel is None:
+        return None, None
+
+    audio_path = root / _strip_dataset_prefix(audio_rel, root)
+    flame_path = root / _strip_dataset_prefix(flame_rel, root)
+    if not audio_path.exists() or not flame_path.exists():
+        return None, None
+
+    return audio_path, flame_path
+
+
 def _resolve_path_with_dataset_prefix(rel_path: str, dataset_name: str, data_roots: List[Path]) -> Optional[Path]:
     """Resolve a relative path that may include dataset name prefix.
     
@@ -29,6 +121,7 @@ def _resolve_path_with_dataset_prefix(rel_path: str, dataset_name: str, data_roo
     Returns:
         Resolved Path if found, None otherwise
     """
+    rel_path = _normalize_rel_path(rel_path)
     if rel_path is None:
         return None
     
@@ -56,7 +149,7 @@ def _resolve_path_with_dataset_prefix(rel_path: str, dataset_name: str, data_roo
         if (root / rel_path).exists():
             return root
         # Try removing common dataset prefixes
-        for prefix in ['MultiModal200/', 'MEAD_VHAP/', 'digital_human/']:
+        for prefix in ['MultiModal200/', 'MEAD_VHAP/', 'digital_human/', 'seamless_mini/', 'seamless_small/']:
             if rel_path.startswith(prefix):
                 rel_path_stripped = rel_path[len(prefix):]
                 if (root / rel_path_stripped).exists():
@@ -95,21 +188,21 @@ def _load_stats(stats_file: Optional[Path]) -> Optional[Dict[str, torch.Tensor]]
 
 
 def _entry_has_neck_pose(meta: Dict[str, Any], root: Path) -> bool:
-    flame_rel = meta.get('flame_coeff_save_path') or meta.get('flame_path') or meta.get('flame_coeff_path')
+    flame_rel = _get_flame_rel(meta)
     if flame_rel is None:
         return False
     flame_rel_stripped = _strip_dataset_prefix(flame_rel, root)
     flame_path = root / flame_rel_stripped
     if not flame_path.exists():
-        return True
+        return False
     try:
         with np.load(flame_path, allow_pickle=True) as data:
             keys = set(data.files)
     except Exception:
-        return True
+        return False
     if 'expcode' in keys:
         return False
-    return 'neck_pose' in keys or 'neck' in keys
+    return 'neck_pose' in keys or 'neck' in keys or 'pose_params' in keys
 
 
 class MotionJsonDataset(data.Dataset):
@@ -161,11 +254,11 @@ class MotionJsonDataset(data.Dataset):
 
     @staticmethod
     def _select_dataset_name(meta: Dict[str, Any], json_path: Path) -> str:
-        return meta.get('dataset') or meta.get('dataset_name') or json_path.stem
+        return _select_dataset_name_from_meta(meta, json_path)
 
     def _resolve_sample_root(self, meta: Dict[str, Any], json_path: Path) -> Path:
-        audio_rel = meta.get('audio_path') or meta.get('audio')
-        flame_rel = meta.get('flame_coeff_save_path') or meta.get('flame_path') or meta.get('flame_coeff_path')
+        audio_rel = _get_audio_rel(meta)
+        flame_rel = _get_flame_rel(meta)
         dataset_name = self._select_dataset_name(meta, json_path)
         
         # Try to resolve using dataset-aware path resolution
@@ -180,25 +273,38 @@ class MotionJsonDataset(data.Dataset):
     def _load_entries(self) -> List[Dict[str, Any]]:
         entries = []
         skipped_no_neck = 0
+        skipped_missing_required = 0
         for json_rel in self.data_jsons:
             json_path = self._resolve_json_path(json_rel)
             with open(json_path, 'r') as f:
                 content = json.load(f)
-            for sample_id, meta in content.items():
+            for sample in _flatten_json_content(content):
+                sample_id = sample['sample_id']
+                dialog_id = sample['dialog_id']
+                partner_id = sample['partner_id']
+                meta = sample['meta']
                 dataset_name = self._select_dataset_name(meta, json_path)
                 root = self._resolve_sample_root(meta, json_path)
+                audio_path, flame_path = _resolve_required_paths(meta, root)
+                if audio_path is None or flame_path is None:
+                    skipped_missing_required += 1
+                    continue
                 if self.use_neck_pose and not _entry_has_neck_pose(meta, root):
                     skipped_no_neck += 1
                     continue
                 entries.append({
                     'json_path': json_path,
                     'sample_id': sample_id,
+                    'dialog_id': dialog_id,
+                    'partner_id': partner_id,
                     'meta': meta,
                     'dataset_name': dataset_name,
                     'root': root,
                 })
         if len(entries) == 0:
             raise RuntimeError('No samples found in provided json files.')
+        if skipped_missing_required > 0:
+            print(f'Warning: skipped {skipped_missing_required} samples with missing audio/flame paths for motion dataset.')
         if skipped_no_neck > 0:
             print(f'Warning: skipped {skipped_no_neck} samples without neck_pose for motion dataset.')
         return entries
@@ -243,7 +349,7 @@ class MotionJsonDataset(data.Dataset):
         dataset_name = entry['dataset_name']
         root = entry['root']
 
-        flame_rel = meta.get('flame_coeff_save_path') or meta.get('flame_path') or meta.get('flame_coeff_path')
+        flame_rel = _get_flame_rel(meta)
         if flame_rel is None:
             raise KeyError(f'Missing flame path for sample {entry["sample_id"]}')
         # Strip dataset prefix if present
@@ -289,7 +395,7 @@ class MotionJsonDataset(data.Dataset):
             coef_clip['neck'] = neck_clip
         coef_clip = self._apply_coef_stats(coef_clip)
 
-        audio_rel = meta.get('audio_path') or meta.get('audio')
+        audio_rel = _get_audio_rel(meta)
         if audio_rel is None:
             raise KeyError(f'Missing audio_path for sample {entry["sample_id"]}')
         # Strip dataset prefix if present
@@ -349,11 +455,11 @@ class MotionInferenceDataset(data.Dataset):
 
     @staticmethod
     def _select_dataset_name(meta: Dict[str, Any], json_path: Path) -> str:
-        return meta.get('dataset') or meta.get('dataset_name') or json_path.stem
+        return _select_dataset_name_from_meta(meta, json_path)
 
     def _resolve_sample_root(self, meta: Dict[str, Any], json_path: Path) -> Path:
-        audio_rel = meta.get('audio_path') or meta.get('audio')
-        flame_rel = meta.get('flame_coeff_save_path') or meta.get('flame_path') or meta.get('flame_coeff_path')
+        audio_rel = _get_audio_rel(meta)
+        flame_rel = _get_flame_rel(meta)
         dataset_name = self._select_dataset_name(meta, json_path)
         
         # Try to resolve using dataset-aware path resolution
@@ -367,17 +473,28 @@ class MotionInferenceDataset(data.Dataset):
 
     def _load_entries(self) -> List[Dict[str, Any]]:
         entries = []
+        skipped_missing_required = 0
         for json_rel in self.data_jsons:
             json_path = self._resolve_json_path(json_rel)
             with open(json_path, 'r') as f:
                 content = json.load(f)
-            for sample_id, meta in content.items():
+            for sample in _flatten_json_content(content):
+                sample_id = sample['sample_id']
+                dialog_id = sample['dialog_id']
+                partner_id = sample['partner_id']
+                meta = sample['meta']
                 dataset_name = self._select_dataset_name(meta, json_path)
                 root = self._resolve_sample_root(meta, json_path)
+                audio_path, flame_path = _resolve_required_paths(meta, root)
+                if audio_path is None or flame_path is None:
+                    skipped_missing_required += 1
+                    continue
                 style_id = build_style_id(meta)
                 entries.append({
                     'json_path': json_path,
                     'sample_id': sample_id,
+                    'dialog_id': dialog_id,
+                    'partner_id': partner_id,
                     'meta': meta,
                     'dataset_name': dataset_name,
                     'root': root,
@@ -385,6 +502,8 @@ class MotionInferenceDataset(data.Dataset):
                 })
         if len(entries) == 0:
             raise RuntimeError('No samples found in provided json files.')
+        if skipped_missing_required > 0:
+            print(f'Warning: skipped {skipped_missing_required} samples with missing audio/flame paths for inference dataset.')
         return entries
 
     def __len__(self):
@@ -396,7 +515,7 @@ class MotionInferenceDataset(data.Dataset):
         dataset_name = entry['dataset_name']
         root = entry['root']
 
-        flame_rel = meta.get('flame_coeff_save_path') or meta.get('flame_path') or meta.get('flame_coeff_path')
+        flame_rel = _get_flame_rel(meta)
         if flame_rel is None:
             raise KeyError(f'Missing flame path for sample {entry["sample_id"]}')
         # Strip dataset prefix if present
@@ -417,7 +536,7 @@ class MotionInferenceDataset(data.Dataset):
             motion = torch.cat([exp, jaw], dim=-1)
         seq_len = motion.shape[0]
 
-        audio_rel = meta.get('audio_path') or meta.get('audio')
+        audio_rel = _get_audio_rel(meta)
         if audio_rel is None:
             raise KeyError(f'Missing audio_path for sample {entry["sample_id"]}')
         # Strip dataset prefix if present
@@ -425,12 +544,14 @@ class MotionInferenceDataset(data.Dataset):
         audio_path = root / audio_rel_stripped
         if not audio_path.exists():
             raise FileNotFoundError(f'Audio not found: {audio_path}')
-        audio, sr = torchaudio.load(audio_path)
+        audio, sr = torchaudio.load(str(audio_path))
         if audio.shape[0] > 1:
             audio = torch.mean(audio, dim=0, keepdim=True)
         audio = audio.squeeze(0)
         if sr != 16000:
             audio = torchaudio.functional.resample(audio, sr, 16000)
+
+        original_audio_seconds = float(audio.shape[0]) / 16000.0
 
         audio_mean = torch.mean(audio)
         audio_std = torch.std(audio)
@@ -448,6 +569,9 @@ class MotionInferenceDataset(data.Dataset):
             'dataset_name': dataset_name,
             'style_id': entry.get('style_id'),
             'sample_id': entry['sample_id'],
+            'dialog_id': entry.get('dialog_id'),
+            'partner_id': entry.get('partner_id'),
+            'audio_seconds': original_audio_seconds,
             'meta': meta,
         }
 
@@ -498,11 +622,11 @@ class MotionJsonDatasetForSE(data.Dataset):
 
     @staticmethod
     def _select_dataset_name(meta: Dict[str, Any], json_path: Path) -> str:
-        return meta.get('dataset') or meta.get('dataset_name') or json_path.stem
+        return _select_dataset_name_from_meta(meta, json_path)
 
     def _resolve_sample_root(self, meta: Dict[str, Any], json_path: Path) -> Path:
-        audio_rel = meta.get('audio_path') or meta.get('audio')
-        flame_rel = meta.get('flame_coeff_save_path') or meta.get('flame_path') or meta.get('flame_coeff_path')
+        audio_rel = _get_audio_rel(meta)
+        flame_rel = _get_flame_rel(meta)
         dataset_name = self._select_dataset_name(meta, json_path)
         
         # Try to resolve using dataset-aware path resolution
@@ -517,25 +641,38 @@ class MotionJsonDatasetForSE(data.Dataset):
     def _load_entries(self) -> List[Dict[str, Any]]:
         entries = []
         skipped_no_neck = 0
+        skipped_missing_required = 0
         for json_rel in self.data_jsons:
             json_path = self._resolve_json_path(json_rel)
             with open(json_path, 'r') as f:
                 content = json.load(f)
-            for sample_id, meta in content.items():
+            for sample in _flatten_json_content(content):
+                sample_id = sample['sample_id']
+                dialog_id = sample['dialog_id']
+                partner_id = sample['partner_id']
+                meta = sample['meta']
                 dataset_name = self._select_dataset_name(meta, json_path)
                 root = self._resolve_sample_root(meta, json_path)
+                audio_path, flame_path = _resolve_required_paths(meta, root)
+                if audio_path is None or flame_path is None:
+                    skipped_missing_required += 1
+                    continue
                 if self.use_neck_pose and not _entry_has_neck_pose(meta, root):
                     skipped_no_neck += 1
                     continue
                 entries.append({
                     'json_path': json_path,
                     'sample_id': sample_id,
+                    'dialog_id': dialog_id,
+                    'partner_id': partner_id,
                     'meta': meta,
                     'dataset_name': dataset_name,
                     'root': root,
                 })
         if len(entries) == 0:
             raise RuntimeError('No samples found in provided json files.')
+        if skipped_missing_required > 0:
+            print(f'Warning: skipped {skipped_missing_required} samples with missing audio/flame paths for style encoder dataset.')
         if skipped_no_neck > 0:
             print(f'Warning: skipped {skipped_no_neck} samples without neck_pose for style encoder dataset.')
         return entries
@@ -592,7 +729,7 @@ class MotionJsonDatasetForSE(data.Dataset):
         dataset_name = entry['dataset_name']
         root = entry['root']
 
-        flame_rel = meta.get('flame_coeff_save_path') or meta.get('flame_path') or meta.get('flame_coeff_path')
+        flame_rel = _get_flame_rel(meta)
         if flame_rel is None:
             raise KeyError(f'Missing flame path for sample {entry["sample_id"]}')
         # Strip dataset prefix if present

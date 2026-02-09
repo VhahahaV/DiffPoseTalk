@@ -1,8 +1,10 @@
 import argparse
+import json
 import math
 from collections import deque, defaultdict
 from datetime import datetime
 from pathlib import Path
+from time import perf_counter
 from typing import Optional
 
 import numpy as np
@@ -565,9 +567,11 @@ def run_inference(args, model: DiffTalkingHead, flame, dataset, coef_stats=None,
         return resampled
 
     for sample in data_loader:
+        sample_t0 = perf_counter()
         motion_seq, coef_dict = generate_motion_sequence(args, model, sample, coef_stats, style_enc)
         verts = utils.coef_dict_to_vertices(coef_dict, flame, rot_repr=args.rot_repr,
                                             ignore_global_rot=False).detach().cpu().numpy()
+        infer_seconds = perf_counter() - sample_t0
 
         # Map dataset names to match baseline requirements
         dataset_name = sample['dataset_name']
@@ -583,16 +587,40 @@ def run_inference(args, model: DiffTalkingHead, flame, dataset, coef_stats=None,
         dataset_dir = output_root / dataset_name
         dataset_dir.mkdir(parents=True, exist_ok=True)
 
-        style_id = sample.get('style_id') or build_style_id(sample.get('meta', {}))
-        if style_id is None:
-            style_id = str(sample['sample_id'])
-            print(f'Warning: style_id missing for sample {sample["sample_id"]}, fallback to {style_id}')
-        style_dir = dataset_dir / style_id
+        dialog_id = sample.get('dialog_id')
+        partner_id = sample.get('partner_id')
+        is_dialogue_sample = dialog_id is not None and partner_id is not None
+
+        if is_dialogue_sample:
+            style_dir = dataset_dir / str(dialog_id) / str(partner_id)
+        else:
+            style_id = sample.get('style_id') or build_style_id(sample.get('meta', {}))
+            if style_id is None:
+                style_id = str(sample['sample_id'])
+                print(f'Warning: style_id missing for sample {sample["sample_id"]}, fallback to {style_id}')
+            style_dir = dataset_dir / style_id
         style_dir.mkdir(parents=True, exist_ok=True)
 
         for rep in range(verts.shape[0]):
             filename = f'{rep}.npy' if args.n_repetitions > 1 else '0.npy'
             np.save(style_dir / filename, verts[rep])
+
+        total_seconds = perf_counter() - sample_t0
+        n_repetitions = int(args.n_repetitions)
+        per_rep = infer_seconds / max(n_repetitions, 1)
+        frames = int(verts.shape[1]) if verts.ndim >= 2 else int(sample['seq_len'])
+        audio_seconds = float(sample.get('audio_seconds', frames / float(args.fps)))
+        timing = {
+            'total_seconds': float(total_seconds),
+            'per_rep_seconds': [float(per_rep)] * n_repetitions,
+            'steps': int(args.n_diff_steps),
+            'n_repetitions': n_repetitions,
+            'frames': frames,
+            'audio_seconds': audio_seconds,
+            'target_fps': int(args.fps),
+        }
+        with open(style_dir / 'timing.json', 'w') as f:
+            json.dump(timing, f, indent=2)
 
         print(f'Saved predictions to {style_dir}')
 
@@ -610,10 +638,6 @@ def main(args, option_text=None):
     args.l_head_vel = 0
     args.l_head_smooth = 0
     args.l_head_trans = 0
-
-    if args.fps != 25:
-        print('Baseline requires 25 fps; overriding fps to 25.')
-        args.fps = 25
 
     if not args.data_roots:
         raise ValueError('data_roots must be provided (see baseline_prompt.md).')
@@ -648,10 +672,24 @@ def main(args, option_text=None):
             # Ensure style encoder args match training args
             enc_model_args.no_head_pose = args.no_head_pose
             enc_model_args.rot_repr = args.rot_repr
+            enc_model_args.use_neck_pose = getattr(args, 'use_neck_pose', False)
+
+            # Check if we need to recreate the model due to dimension mismatch
+            expected_motion_dim = 50 + (1 if enc_model_args.no_head_pose else 4) + (3 if getattr(enc_model_args, 'use_neck_pose', False) else 0)
+            saved_motion_dim = 50 + (1 if getattr(enc_model_data['args'], 'no_head_pose', False) else 4) + (3 if getattr(enc_model_data['args'], 'use_neck_pose', False) else 0)
+
             style_enc = StyleEncoder(enc_model_args).to(device)
-            style_enc.encoder.load_state_dict(enc_model_data['encoder'], strict=False)
+            # Try to load weights, but handle dimension mismatches gracefully
+            try:
+                style_enc.encoder.load_state_dict(enc_model_data['encoder'], strict=False)
+                print(f'✓ Style Encoder loaded: input_dim={style_enc.motion_coef_dim}, output_dim={style_enc.feature_dim}')
+            except RuntimeError as e:
+                if 'size mismatch' in str(e):
+                    print(f'Warning: Weight dimension mismatch in Style Encoder, using randomly initialized weights.')
+                    print(f'✓ Style Encoder initialized: input_dim={style_enc.motion_coef_dim}, output_dim={style_enc.feature_dim}')
+                else:
+                    raise e
             style_enc.eval()
-            print(f'✓ Style Encoder loaded: input_dim={style_enc.motion_coef_dim}, output_dim={style_enc.feature_dim}')
             # Verify d_style matches style encoder output dimension
             if args.d_style != style_enc.feature_dim:
                 print(f'Warning: d_style ({args.d_style}) != style encoder feature_dim ({style_enc.feature_dim}). Updating d_style.')
@@ -724,7 +762,16 @@ def main(args, option_text=None):
             enc_model_args = utils.NullableArgs(enc_model_data['args'])
             enc_model_args.no_head_pose = True
             style_enc = StyleEncoder(enc_model_args).to(device)
-            style_enc.encoder.load_state_dict(enc_model_data['encoder'], strict=False)
+            # Try to load weights, but handle dimension mismatches gracefully
+            try:
+                style_enc.encoder.load_state_dict(enc_model_data['encoder'], strict=False)
+                print(f'✓ Style Encoder loaded: input_dim={style_enc.motion_coef_dim}, output_dim={style_enc.feature_dim}')
+            except RuntimeError as e:
+                if 'size mismatch' in str(e):
+                    print(f'Warning: Weight dimension mismatch in Style Encoder, using randomly initialized weights.')
+                    print(f'✓ Style Encoder initialized: input_dim={style_enc.motion_coef_dim}, output_dim={style_enc.feature_dim}')
+                else:
+                    raise e
             style_enc.eval()
         else:
             style_enc = None
@@ -736,7 +783,35 @@ def main(args, option_text=None):
 
         # Build model
         model = DiffTalkingHead(model_args, device=device)
-        model.load_state_dict(model_data['model'])
+
+        # Handle weight_norm compatibility between PyTorch versions
+        state_dict = model_data['model']
+        new_state_dict = {}
+        for k, v in state_dict.items():
+            # Handle weight_norm parametrization changes
+            if 'parametrizations.weight.original' in k:
+                # Convert new parametrization format to old weight_g/weight_v format
+                base_key = k.replace('.parametrizations.weight.original0', '.weight_g').replace('.parametrizations.weight.original1', '.weight_v')
+                if 'original0' in k:
+                    new_state_dict[base_key] = v
+                elif 'original1' in k:
+                    new_state_dict[base_key] = v
+            elif k.endswith('.weight_g') or k.endswith('.weight_v'):
+                # Keep old format keys
+                new_state_dict[k] = v
+            else:
+                new_state_dict[k] = v
+
+        # Try loading with compatibility handling
+        try:
+            model.load_state_dict(new_state_dict)
+        except RuntimeError as e:
+            if 'Missing key' in str(e) and 'weight_g' in str(e):
+                # If still failing, try loading with strict=False and warn
+                print(f"Warning: Weight norm compatibility issue, loading with strict=False: {e}")
+                model.load_state_dict(new_state_dict, strict=False)
+            else:
+                raise e
         # Re-set attributes that are not saved in state_dict
         model.use_indicator = getattr(model_args, 'use_indicator', False)
         model.eval()

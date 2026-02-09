@@ -99,11 +99,11 @@ def test(args, model: StyleEncoder, test_loader, current_iter, n_rounds=10, mode
             return
 
         description = f'(Iter {current_iter:>6}) {mode} loss: [{np.mean(loss_log):.3e}] (batches: {len(loss_log)})'
-    print(description)
+        print(description)
 
-    if writer is not None:
-        # write to tensorboard
-        writer.add_scalar(f'{mode}/loss', np.mean(loss_log), current_iter)
+        if writer is not None:
+            # write to tensorboard
+            writer.add_scalar(f'{mode}/loss', np.mean(loss_log), current_iter)
 
     except Exception as e:
         print(f'(Iter {current_iter:>6}) {mode} error: {e}')
